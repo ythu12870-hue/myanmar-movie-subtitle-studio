@@ -1,0 +1,2 @@
+.subtitle-results{margin-top:16px;padding:14px;border:1px solid #dce4ef;border-radius:14px;max-height:360px;overflow:auto;background:rgba(255,255,255,.04)}
+.subtitle-results>strong{display:block;margin-bottom:10px}.cue-row{padding:9px 0;border-top:1px solid rgba(130,145,170,.2)}.cue-row small{opacity:.7}.cue-row p{margin:5px 0 0;white-space:pre-wrap}.cue-translation{color:#42b8a5}.spin{animation:spin 1s linear infinite}@keyframes spin{to{transform:rotate(360deg)}}

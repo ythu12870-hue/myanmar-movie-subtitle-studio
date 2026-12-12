@@ -1,0 +1,11 @@
+# Optional local AI dependencies. These models run on your own computer.
+# Faster-Whisper is used for speech-to-text.
+faster-whisper==1.1.1
+
+# The configured English-to-Burmese translation adapter uses a cached Hugging Face model.
+# Install these only if the model packages are not already present in your Python environment.
+transformers>=4.45,<5
+sentencepiece>=0.2.0
+huggingface-hub>=0.26
+# PyTorch CPU installation can be large; install the CPU wheel suitable for your Python version.
+torch>=2.5,<3
