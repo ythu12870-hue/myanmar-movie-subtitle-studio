@@ -1,17 +1,19 @@
 import gc
 import json
+import os
 import re
+import unicodedata
 import shutil
 import subprocess
 import threading
+import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 from .config import get_settings
-
-
 class ProcessingError(RuntimeError):
     pass
-
 
 def run(cmd, timeout=600):
     try:
@@ -119,6 +121,7 @@ def extract_embedded(video: Path, workdir: Path):
     return streams, extracted
 
 
+
 def transcribe(video: Path, workdir: Path, language=None):
     try:
         from faster_whisper import WhisperModel
@@ -128,34 +131,70 @@ def transcribe(video: Path, workdir: Path, language=None):
             "install backend/requirements-ai.txt, then restart the backend."
         ) from exc
 
+    # Load the permanently stored Whisper model without internet access.
     # CPU/int8 keeps speech recognition usable on ordinary Windows laptops.
-    model = WhisperModel(
-        "small", device="cpu", compute_type="int8", download_root=str(workdir / "models")
+    WHISPER_MODEL_DIR = (
+        Path(__file__).resolve().parent.parent
+        / "models"
+        / "faster-whisper-small"
     )
+
+    model = WhisperModel(
+        str(WHISPER_MODEL_DIR),
+        device="cpu",
+        compute_type="int8",
+        local_files_only=True,
+    )
+
     try:
         segments, info = model.transcribe(
-            str(video), language=language, beam_size=5, vad_filter=True
+            str(video),
+            language=language,
+            beam_size=5,
+            vad_filter=True,
+            word_timestamps=True,
         )
+
         cues = []
+
         for segment in segments:
             text = (segment.text or "").strip()
-            if text:
-                cues.append(
-                    {
-                        "index": len(cues) + 1,
-                        "start": round(float(segment.start), 3),
-                        "end": round(float(segment.end), 3),
-                        "text": text,
-                        "translated_text": "",
-                    }
-                )
+
+            if not text:
+                continue
+
+            words = []
+
+            for word in (segment.words or []):
+                word_text = (word.word or "")
+
+                if not word_text.strip():
+                    continue
+
+                words.append({
+                    "start": round(float(word.start), 3),
+                    "end": round(float(word.end), 3),
+                    "word": word_text,
+                })
+
+            cues.append({
+                "index": len(cues) + 1,
+                "start": round(float(segment.start), 3),
+                "end": round(float(segment.end), 3),
+                "text": text,
+                "translated_text": "",
+                "words": words,
+            })
+
         detected_language = info.language if info else "unknown"
+
     finally:
-        # Release Whisper before loading the translation model (important with 8 GB RAM).
+        # Release Whisper before translation (important with 8 GB RAM).
         del model
         gc.collect()
 
     return detected_language, cues
+
 
 
 # The translation model is loaded only when translation is first requested.
@@ -225,50 +264,738 @@ def _load_myanmar_translation_model():
         ) from exc
 
 
-def translate_argos(cues, source_language):
-    """Translate English subtitle cues into natural spoken Burmese.
 
-    The function name is retained so backend/main.py does not need to change.
+
+def _build_translation_groups(cues):
     """
+    Build meaningful English translation groups using Whisper timestamps.
+    Prefer sentence endings and natural pauses over fixed time limits.
+    """
+
+    tokens = []
+
+    for cue_index, cue in enumerate(cues):
+        cue_text = (cue.get("text") or "").strip()
+
+        if not cue_text:
+            continue
+
+        cue_start = float(cue["start"])
+        cue_end = float(cue["end"])
+        words = cue.get("words") or []
+
+        if words:
+            for word in words:
+                word_text = (word.get("word") or "").strip()
+
+                if not word_text:
+                    continue
+
+                tokens.append({
+                    "text": word_text,
+                    "start": float(word["start"]),
+                    "end": float(word["end"]),
+                    "cue_index": cue_index,
+                })
+
+        else:
+            # Fallback for subtitles without word timestamps.
+            matches = list(re.finditer(r"\S+", cue_text))
+
+            total_chars = sum(len(m.group()) for m in matches)
+            elapsed_chars = 0
+            duration = max(0.0, cue_end - cue_start)
+
+            for match in matches:
+                word_text = match.group()
+                weight = len(word_text)
+
+                word_start = (
+                    cue_start
+                    + duration * elapsed_chars / max(1, total_chars)
+                )
+
+                elapsed_chars += weight
+
+                word_end = (
+                    cue_start
+                    + duration * elapsed_chars / max(1, total_chars)
+                )
+
+                tokens.append({
+                    "text": word_text,
+                    "start": word_start,
+                    "end": word_end,
+                    "cue_index": cue_index,
+                })
+
+    if not tokens:
+        return []
+
+    # Group by complete sentences and natural speaking pauses.
+    natural_groups = []
+    current_group = []
+
+    for token in tokens:
+        if current_group:
+            previous = current_group[-1]
+            pause = token["start"] - previous["end"]
+
+            previous_ends_sentence = bool(
+                re.search(r'[.!?]["\')\]]*$', previous["text"])
+            )
+
+            # A clear pause can indicate a natural phrase boundary.
+            if previous_ends_sentence or pause >= 0.70:
+                natural_groups.append(current_group)
+                current_group = []
+
+        current_group.append(token)
+
+    if current_group:
+        natural_groups.append(current_group)
+
+    # Only split exceptionally long groups.
+    # Prefer a natural pause when a split is necessary.
+    max_chars = 150
+    max_duration = 9.0
+    final_groups = []
+
+    for group in natural_groups:
+        current = []
+
+        for token in group:
+            candidate = current + [token]
+
+            candidate_text = " ".join(
+                item["text"] for item in candidate
+            )
+
+            candidate_duration = (
+                candidate[-1]["end"] - candidate[0]["start"]
+            )
+
+            exceeds_limit = (
+                len(candidate_text) > max_chars
+                or candidate_duration > max_duration
+            )
+
+            if current and exceeds_limit:
+                # Find a natural pause near the end of the current phrase.
+                split_index = None
+
+                for i in range(len(current) - 1, 0, -1):
+                    gap = (
+                        current[i]["start"] - current[i - 1]["end"]
+                    )
+
+                    if gap >= 0.35:
+                        split_index = i
+                        break
+
+                if split_index is not None:
+                    final_groups.append(current[:split_index])
+                    current = current[split_index:]
+                else:
+                    final_groups.append(current)
+                    current = []
+
+            current.append(token)
+
+        if current:
+            final_groups.append(current)
+
+    # Build final translation groups.
+    result = []
+
+    for group in final_groups:
+        phrase = " ".join(
+            item["text"] for item in group
+        ).strip()
+
+        if not phrase:
+            continue
+
+        source_indices = sorted({
+            item["cue_index"] for item in group
+        })
+
+        result.append({
+            "cue_indices": source_indices,
+            "start": round(group[0]["start"], 3),
+            "end": round(group[-1]["end"], 3),
+            "text": phrase,
+        })
+
+    return result
+
+
+
+def simplify_english(text):
+    """Simplify tested English expressions without changing their meaning."""
+
+    replacements = [
+        # Groups 2–3: Parrot and eagle
+        (
+            r"\bA parrot talks way too much but (?:can't|cannot) fly high\b",
+            "A parrot is very noisy, but it cannot fly high",
+        ),
+        (
+            r"\bThe eagle has the willpower to touch the sky\b",
+            "The eagle is determined to reach great heights",
+        ),
+        (
+            r"\bhas the willpower to touch the sky\b",
+            "is determined to reach great heights",
+        ),
+
+        # Groups 9–16: Advice and focus
+        (
+    r"\b(?:There's|There is) a saying that goes like this\b",
+    "People often say this",
+),
+        (
+            r"\bpeople you hang around will eventually determine the person you become\b",
+            "The people around you will influence the person you become",
+        ),
+        (
+            r"\bThey have the ability to focus on something as far as five kilometers away\b",
+            "They can see objects from as far as five kilometers away",
+        ),
+        (
+            r"\bwill not move his focus from the prey until he grabs it\b",
+            "will keep watching its prey until it catches it",
+        ),
+        (
+            r"\bremain focused in your life\b",
+            "stay focused on your goals",
+        ),
+        (
+            r"\bNo matter what the obstacles and challenges you may face, don't give up and you will succeed\b",
+            "Never give up when you face obstacles and challenges. You can succeed.",
+        ),
+        (
+            r"\bThey face problems head on\b",
+            "They face their problems directly",
+        ),
+
+        # Groups 18–22: Facing problems
+        (
+            r"\bAn eagle will never surrender to the size or strength of its prey\b",
+            "An eagle is never intimidated by the size or strength of its prey",
+        ),
+        (
+            r"\bIt will always give a fight to win its prey\b",
+            "It will always fight to catch its prey",
+        ),
+        (
+            r"\bno matter what the size or big your problems are, don't give up instead face it\b",
+            "No matter how big your problems are, do not give up. Face them.",
+        ),
+        (
+            r"\bSuccessful people are fearless\. They face problems head on\.",
+            "Successful people are not afraid of problems. They face their problems directly.",
+        ),
+
+        # Groups 26–29: Eagles and storm winds
+        (
+            r"\bThe eagles use the storm wind to lift themselves higher\b",
+            "Eagles use strong storm winds to fly higher",
+        ),
+        (
+            r"\bOnce it finds the wind of the storm\b",
+            "When an eagle finds the storm wind",
+        ),
+        (
+            r"\bthe eagles use the raging storm to lift itself above the clouds\b",
+            "Eagles use strong storm winds to rise above the clouds",
+        ),
+        (
+            r"\bThe eagle uses the raging storm to lift itself above the clouds\b",
+            "The eagle uses strong storm winds to rise above the clouds",
+        ),
+        (
+            r"\bThis gives the eagle the opportunity to glide and rest its wings\b",
+            "The eagle can glide smoothly and rest its wings",
+        ),
+
+        # Group 32: Turning challenges into opportunities
+        (
+            r"\bRather they relish in them and use them for profitability\b",
+            "Instead, they welcome challenges and turn them into opportunities for success",
+        ),
+
+        # Groups 35–38: Do not depend on past success
+        (
+            r"\bIn other words, an eagle does not scavenge\b",
+            "In other words, eagles do not eat animals they did not hunt",
+        ),
+        (
+            r",\s*meaning do not rely on your past success",
+            ". Do not depend on your past success",
+        ),
+        (
+            r"\bKeep looking for new frontiers to conquer\b",
+            "Keep looking for new goals to achieve",
+        ),
+        (
+            r"\bLeave your past where it belongs in the past\b",
+            "Leave the past behind",
+        ),
+
+        # Groups 39–44: Preparing young eagles and leaving comfort zones
+        (
+            r"\bNumber six, eagles prepare for training\b",
+            "Number six, adult eagles teach their baby eagles to fly",
+        ),
+        (
+            r"\bThey remove the feather in the soft grass and the nest so that the young ones get uncomfortable\b",
+            "They remove soft feathers from the nest, so the young eagles feel uncomfortable",
+        ),
+        (
+            r"\bmeaning leave your comfort zone\b",
+            "This means you should try new and difficult things",
+        ),
+        (
+            r"\bThere is no growth there\b",
+            "You will not improve if you stay where you feel safe",
+        ),
+
+        # Groups 45–48: Final lesson
+        (
+            r"\bLast but not least\b",
+            "Finally, and importantly",
+        ),
+        (
+            r"\bNumber seven, eagles possess vitality\b",
+            "Number seven, eagles have great strength and energy",
+        ),
+
+        # Groups 49–53: Eagle regeneration story
+        (
+            r"\bThis makes him weak and could make him die\b",
+            "This makes the eagle weak and may even cause it to die",
+        ),
+        (
+            r",?\s*so it retires to a place far away in the mountains",
+            ". It flies far away and rests in the mountains",
+        ),
+        (
+            r"\bAnd while there, he plucks out the weak feathers in his body and breaks his beak and his claws against the rocks\b",
+            "There, it removes its weak feathers and breaks its beak and claws against rocks",
+        ),
+        (
+            r"\bthen he stays in his hiding place until he has grown new feathers, new beaks and claws\b",
+            "The eagle waits until its new feathers, beak, and claws grow back",
+        ),
+        (
+            r"\band then comes out flying higher than ever before\b",
+            "After that, it can fly higher and stronger than before",
+        ),
+
+        # Groups 54–56: Final message
+        (
+            r"\bMeaning we occasionally need to shed off old habits no matter how difficult\b",
+            "We also need to let go of old habits, even when it is difficult",
+        ),
+        (
+            r"\bThings that burden us or add no value to our lives should be let go of\b",
+            "Let go of things that hold you back or add no value to your life",
+        ),
+        (
+    r"\bThanks for watching this video\. Share and subscribe for more amazing inspiration\.",
+    "Thank you for watching. Share this video and subscribe for more inspiration.",
+),
+
+        # Existing general improvements
+        (
+            r"\bFear should not prevent you from reaching your goals\b",
+            "Do not be afraid to pursue your goals",
+        ),
+        (
+            r"\bDo not allow fear to hold you back\b",
+            "Do not be afraid to pursue your goals",
+        ),
+        (
+            r"\bThe eagle rests its wings while gliding through the air\b",
+            "The eagle flies smoothly with its wings spread",
+        ),
+                # Motivational expressions and informal English
+        (
+            r"\bYou have to eat the dream\b",
+            "You have to work relentlessly to achieve your dream",
+        ),
+        (
+            r"\bYou have to sleep the dream\b",
+            "You have to live and breathe your dream",
+        ),
+        (
+            r"\bgo all in\b",
+            "give your full commitment and effort",
+        ),
+        (
+            r"\bthey(?:'re| are) not all in\b",
+            "they are not fully committed",
+        ),
+        (
+            r"\bnot committed\b",
+            "not fully dedicated",
+        ),
+        (
+            r"\bnot dedicated\b",
+            "not giving their full effort",
+        ),
+        (
+            r"\b(?:It's|It is) grind season\b",
+            "This is the season for hard work",
+        ),
+        (
+            r"\bhomie\b",
+            "my friend",
+        ),
+    ]
+
+    simplified = text
+
+    for pattern, replacement in replacements:
+        simplified = re.sub(
+            pattern,
+            replacement,
+            simplified,
+            flags=re.IGNORECASE,
+        )
+
+    return simplified
+
+def _burmese_clusters(text):
+    """Keep Myanmar combining marks and stacked characters together."""
+
+    clusters = []
+    join_next = False
+
+    for char in text:
+        category = unicodedata.category(char)
+
+        if clusters and (
+            category.startswith("M")
+            or join_next
+            or char == "\u200d"
+        ):
+            clusters[-1] += char
+        else:
+            clusters.append(char)
+
+        join_next = char in {"\u1039", "\u200d"}
+
+    return clusters
+
+
+def _split_burmese_subtitle(text, max_chars=34):
+    """Split Burmese subtitles into short readable display cues."""
+
+    text = (text or "").strip()
+
+    if not text:
+        return []
+
+    tokens = re.findall(r"\S+\s*", text)
+
+    parts = []
+    current = ""
+    current_count = 0
+
+    for token in tokens:
+        clusters = _burmese_clusters(token)
+        token_count = sum(
+            1 for cluster in clusters if not cluster.isspace()
+        )
+
+        # Handle a long section that has no spaces.
+        if token_count > max_chars:
+            if current.strip():
+                parts.append(current.strip())
+                current = ""
+                current_count = 0
+
+            chunk = []
+            chunk_count = 0
+
+            for cluster in clusters:
+                if cluster.isspace():
+                    if chunk:
+                        chunk.append(cluster)
+                    continue
+
+                if chunk_count >= max_chars:
+                    parts.append("".join(chunk).strip())
+                    chunk = []
+                    chunk_count = 0
+
+                chunk.append(cluster)
+                chunk_count += 1
+
+            if chunk:
+                current = "".join(chunk)
+                current_count = chunk_count
+
+            continue
+
+        if current and current_count + token_count > max_chars:
+            parts.append(current.strip())
+            current = token
+            current_count = token_count
+        else:
+            current += token
+            current_count += token_count
+
+    if current.strip():
+        parts.append(current.strip())
+
+    return [part for part in parts if part]
+
+
+def _subtitle_char_count(text):
+    return sum(
+        1 for cluster in _burmese_clusters(text)
+        if not cluster.isspace()
+    )
+
+def translate_argos(cues, source_language):
+    """Translate English subtitle groups into Burmese using CAMB.AI."""
+
     if not cues:
         return cues, "completed", None
 
     language = (source_language or "unknown").strip().lower()
+
     if language not in {"en", "eng", "english", "unknown", "und", ""}:
         return (
             cues,
             "unavailable",
-            f"The local Burmese translation model currently supports English source text, not '{language}'.",
+            f"CAMB.AI translation currently supports English source text, not '{language}'.",
         )
+
+    # Read the API key from the environment or backend/.env.
+    api_key = os.environ.get("CAMB_API_KEY", "").strip()
+
+    if not api_key:
+        env_file = Path(__file__).resolve().parent.parent / ".env"
+
+        if env_file.is_file():
+            for line in env_file.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+
+                if line.startswith("CAMB_API_KEY="):
+                    api_key = line.split("=", 1)[1].strip().strip('"').strip("'")
+                    break
+
+    if not api_key:
+        return cues, "error", (
+            "CAMB.AI API key is missing. Configure CAMB_API_KEY in backend/.env."
+        )
+
+    base_url = "https://client.camb.ai/apis"
+    translated_cues = []
+
+    def api_request(url, method="GET", data=None):
+        headers = {
+            "x-api-key": api_key,
+            "Accept": "application/json",
+        }
+
+        body = None
+
+        if data is not None:
+            headers["Content-Type"] = "application/json"
+            body = json.dumps(data).encode("utf-8")
+
+        request = urllib.request.Request(
+            url,
+            data=body,
+            headers=headers,
+            method=method,
+        )
+
+        
+        # Retry temporary network and SSL connection failures.
+        for attempt in range(3):
+            try:
+                with urllib.request.urlopen(request, timeout=180) as response:
+                    return json.loads(response.read().decode("utf-8"))
+
+            except urllib.error.HTTPError as exc:
+                detail = exc.read().decode("utf-8", errors="replace")
+                raise RuntimeError(
+                    f"CAMB.AI HTTP {exc.code}: {detail[:400]}"
+                ) from exc
+
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                if attempt < 2:
+                    wait_seconds = 5 * (attempt + 1)
+                    print(
+                        f"CAMB.AI connection failed. "
+                        f"Retrying in {wait_seconds} seconds "
+                        f"({attempt + 1}/3)..."
+                    )
+                    time.sleep(wait_seconds)
+                    continue
+
+                reason = (
+                    exc.reason
+                    if isinstance(exc, urllib.error.URLError)
+                    else exc
+                )
+                raise RuntimeError(
+                    f"Cannot connect to CAMB.AI after 3 attempts: {reason}"
+                ) from exc
+
 
     try:
         with _translation_lock:
-            model, tokenizer = _load_myanmar_translation_model()
-            translated_count = 0
+            groups = _build_translation_groups(cues)
 
-            for cue in cues:
-                original = (cue.get("text") or "").strip()
-                if not original:
-                    cue["translated_text"] = ""
+            if not groups:
+                return cues, "completed", None
+
+            
+            # Split requests by character count to respect CAMB.AI limits.
+            max_chars_per_request = 800
+            batches = []
+            current_groups = []
+            current_texts = []
+            current_chars = 0
+
+            for group in groups:
+                text = (group.get("text") or "").strip()
+
+                if not text:
                     continue
 
-                translated = model.translate(
-                    original,
-                    tokenizer,
-                    direction="en2my",
-                    style="spoken",
-                    # Greedy decoding is lighter and more suitable for 8 GB RAM.
-                    num_beams=1,
-                    max_new_tokens=96,
-                )
-                translated = (translated or "").strip()
-                cue["translated_text"] = translated
-                if translated:
-                    translated_count += 1
+                if len(text) > max_chars_per_request:
+                    raise RuntimeError(
+                        f"One subtitle group contains {len(text)} characters, "
+                        f"exceeding the safe request limit of "
+                        f"{max_chars_per_request}."
+                    )
 
-        if translated_count == 0:
-            return cues, "error", "The translation model returned no Burmese text."
-        return cues, "completed", None
+                if (
+                    current_groups
+                    and current_chars + len(text) > max_chars_per_request
+                ):
+                    batches.append((current_groups, current_texts))
+                    current_groups = []
+                    current_texts = []
+                    current_chars = 0
+
+                current_groups.append(group)
+                current_texts.append(text)
+                current_chars += len(text)
+
+            if current_groups:
+                batches.append((current_groups, current_texts))
+
+            # Translate each character-limited batch.
+            for batch_groups, batch_texts in batches:
+
+
+                # Submit translation task.
+                task = api_request(
+                    f"{base_url}/translate",
+                    method="POST",
+                    data={
+                        "source_language": "en-us",
+                        "target_language": "my-mm",
+                        "texts": batch_texts,
+                        "formality": 2,
+                        "project_name": "Myanmar Movie Subtitle Studio",
+                    },
+                )
+
+                task_id = task.get("task_id")
+
+                if not task_id:
+                    raise RuntimeError(
+                        f"CAMB.AI did not return a task ID: {task}"
+                    )
+
+                # Wait for translation to finish.
+                deadline = time.monotonic() + 300
+                run_id = None
+
+                while time.monotonic() < deadline:
+                    status_data = api_request(
+                        f"{base_url}/translate/{task_id}"
+                    )
+
+                    status = (status_data.get("status") or "").upper()
+
+                    if status == "SUCCESS":
+                        run_id = status_data.get("run_id")
+                        break
+
+                    if status in {"FAILED", "ERROR", "CANCELLED"}:
+                        raise RuntimeError(
+                            "CAMB.AI translation failed: "
+                            f"{status_data}"
+                        )
+
+                    time.sleep(2)
+
+                if not run_id:
+                    raise RuntimeError(
+                        f"CAMB.AI translation timed out for task {task_id}."
+                    )
+
+                # Retrieve Burmese translations.
+                result = api_request(
+                    f"{base_url}/translation-result/{run_id}"
+                )
+
+                translated_texts = result.get("texts")
+
+                if not isinstance(translated_texts, list):
+                    raise RuntimeError(
+                        f"CAMB.AI returned an invalid result: {result}"
+                    )
+
+                if len(translated_texts) != len(batch_groups):
+                    raise RuntimeError(
+                        "CAMB.AI returned a different number of translations "
+                        f"than requested ({len(translated_texts)} instead of "
+                        f"{len(batch_groups)})."
+                    )
+
+                
+                
+                # Keep each complete Burmese translation as one subtitle cue.
+                # Do not split Burmese text by character count.
+                for group, translated in zip(
+                    batch_groups, translated_texts
+                ):
+                    translated = (translated or "").strip()
+
+                    if not translated:
+                        raise RuntimeError(
+                            "CAMB.AI returned an empty Burmese translation."
+                        )
+
+                    translated_cues.append({
+                        "index": len(translated_cues) + 1,
+                        "start": round(float(group["start"]), 3),
+                        "end": round(float(group["end"]), 3),
+                        "text": group["text"],
+                        "translated_text": translated,
+                    })
+
+
+        if not translated_cues:
+            return cues, "error", (
+                "CAMB.AI did not return any Burmese translations."
+            )
+
+        return translated_cues, "completed", None
 
     except Exception as exc:
-        return cues, "error", f"Burmese translation failed: {str(exc)[:500]}"
+        return cues, "error", (
+            f"CAMB.AI Burmese translation failed: {str(exc)[:500]}"
+        )

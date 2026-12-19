@@ -117,16 +117,65 @@ export default function App() {
   const [previewTime, setPreviewTime] = useState(0);
   const [cues, setCues] = useState<SubtitleCue[]>([]);
   const [subtitleLanguage, setSubtitleLanguage] = useState<"my" | "en">("my");
-  const [fontFamily, setFontFamily] = useState("Noto Sans Myanmar");
+  const [fontFamily, setFontFamily] = useState("Myanmar Text");
   const [fontSize, setFontSize] = useState(42);
   const [fontColor, setFontColor] = useState("#FFFFFF");
   const [outlineColor, setOutlineColor] = useState("#000000");
   const [backgroundOpacity, setBackgroundOpacity] = useState(35);
   const [subtitlePosition, setSubtitlePosition] = useState("bottom");
   const inputRef = useRef<HTMLInputElement>(null);
+  const recoveryInputRef = useRef<HTMLInputElement>(null);
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const [videoFrame, setVideoFrame] = useState({
+  left: 0,
+  top: 0,
+  width: 0,
+  height: 0
+});
   const t = copy[language];
 
   useEffect(() => () => { if (video?.url) URL.revokeObjectURL(video.url); }, [video]);
+
+  useEffect(() => {
+  const element = videoRef.current;
+
+  if (!element) return;
+
+  const updateVideoFrame = () => {
+    const container = element.parentElement;
+
+    if (!container || !element.videoWidth || !element.videoHeight) return;
+
+    const scale = Math.min(
+      element.clientWidth / element.videoWidth,
+      element.clientHeight / element.videoHeight
+    );
+
+    const width = element.videoWidth * scale;
+    const height = element.videoHeight * scale;
+
+    setVideoFrame({
+      left: (element.clientWidth - width) / 2,
+      top: (element.clientHeight - height) / 2,
+      width,
+      height
+    });
+  };
+
+  element.addEventListener("loadedmetadata", updateVideoFrame);
+  window.addEventListener("resize", updateVideoFrame);
+
+  const observer = new ResizeObserver(updateVideoFrame);
+  observer.observe(element);
+
+  updateVideoFrame();
+
+  return () => {
+    element.removeEventListener("loadedmetadata", updateVideoFrame);
+    window.removeEventListener("resize", updateVideoFrame);
+    observer.disconnect();
+  };
+}, [video?.url]);
 
   const inspectFile = (file?: File) => {
     if (!file) return;
@@ -150,46 +199,204 @@ export default function App() {
     probe.src = url;
   };
 
-  const startAnalysis = async () => {
-    if (!video || busy) return;
-    setBusy(true); setError(""); setCues([]); setJobStatus(language === "my" ? "ဗီဒီယို Upload လုပ်နေသည်..." : "Uploading video...");
-    try {
-      const form = new FormData(); form.append("file", video.file);
-      const upload = await fetch(`${API_BASE}/api/jobs`, { method: "POST", body: form });
+  
+const startAnalysis = async (existingCredentials?: JobInfo) => {
+  if (!video || busy) return;
+
+  setBusy(true);
+  setError("");
+  setCues([]);
+  setJobStatus(
+    existingCredentials
+      ? "Resuming existing job..."
+      : language === "my"
+        ? "ဗီဒီယို Upload လုပ်နေသည်..."
+        : "Uploading video..."
+  );
+
+  try {
+    let credentials: JobInfo;
+
+    if (existingCredentials) {
+      // Reuse the recovered job. Do NOT upload the video again.
+      credentials = existingCredentials;
+    } else {
+      const form = new FormData();
+      form.append("file", video.file);
+
+      const upload = await fetch(`${API_BASE}/api/jobs`, {
+        method: "POST",
+        body: form
+      });
+
       const uploaded = await upload.json();
       if (!upload.ok) throw new Error(uploaded.detail || "Upload failed.");
-      const credentials: JobInfo = uploaded;
-      setJob(credentials);
-      const started = await fetch(`${API_BASE}/api/jobs/${credentials.job_id}/analyze?source=auto`, { method: "POST", headers: { "X-Job-Token": credentials.job_token } });
-      const startData = await started.json();
-      if (!started.ok) throw new Error(startData.detail || "Could not start analysis.");
-      setJobStatus(language === "my" ? "စာတန်းများကို ရှာဖွေ/ဖတ်ရှုနေသည်..." : "Detecting and reading subtitles...");
-      for (let i = 0; i < 360; i++) {
-        await new Promise(resolve => window.setTimeout(resolve, 2000));
-        const statusRes = await fetch(`${API_BASE}/api/jobs/${credentials.job_id}`, { headers: { "X-Job-Token": credentials.job_token } });
-        const statusData = await statusRes.json();
-        if (!statusRes.ok) throw new Error(statusData.detail || "Could not read job status.");
-        if (statusData.status === "failed") throw new Error(statusData.error || "Subtitle analysis failed.");
-        if (statusData.status === "analyzed") {
-          const resultRes = await fetch(`${API_BASE}/api/jobs/${credentials.job_id}/subtitles`, { headers: { "X-Job-Token": credentials.job_token } });
-          const result = await resultRes.json();
-          if (!resultRes.ok) throw new Error(result.detail || "Could not load subtitles.");
-          setCues(result.cues || []);
-          setJobStatus(result.translation_status === "completed" ? (language === "my" ? "စာတန်းများ ရရှိပြီး ဘာသာပြန်ပြီးပါပြီ။" : "Subtitles extracted and translated.") : (result.translation_note || (language === "my" ? "စာတန်းများ ရရှိပါပြီ။ ဘာသာပြန် Model မတပ်ဆင်ရသေးပါ။" : "Subtitles extracted. Translation model is not installed.")));
-          return;
-        }
-        setJobStatus(`${statusData.stage || statusData.status}...`);
+
+      credentials = uploaded;
+    }
+
+    setJob(credentials);
+
+    const started = await fetch(
+      `${API_BASE}/api/jobs/${credentials.job_id}/analyze?source=auto`,
+      {
+        method: "POST",
+        headers: { "X-Job-Token": credentials.job_token }
       }
-      throw new Error("Analysis is taking too long. Check the backend status and try again.");
-    } catch (e) { setError(e instanceof Error ? e.message : "Unexpected processing error."); setJobStatus(""); }
-    finally { setBusy(false); }
-  };
+    );
+
+    const startData = await started.json();
+    if (!started.ok) throw new Error(startData.detail || "Could not start analysis.");
+
+    setJobStatus(
+      language === "my"
+        ? "စာတန်းများကို ရှာဖွေ/ဖတ်ရှုနေသည်..."
+        : "Detecting and reading subtitles..."
+    );
+
+    for (let i = 0; i < 360; i++) {
+      await new Promise(resolve => window.setTimeout(resolve, 2000));
+
+      const statusRes = await fetch(
+        `${API_BASE}/api/jobs/${credentials.job_id}`,
+        { headers: { "X-Job-Token": credentials.job_token } }
+      );
+
+      const statusData = await statusRes.json();
+      if (!statusRes.ok) throw new Error(statusData.detail || "Could not read job status.");
+
+      if (statusData.status === "failed") {
+        throw new Error(statusData.error || "Subtitle analysis failed.");
+      }
+
+      if (statusData.status === "analyzed") {
+        const resultRes = await fetch(
+          `${API_BASE}/api/jobs/${credentials.job_id}/subtitles`,
+          { headers: { "X-Job-Token": credentials.job_token } }
+        );
+
+        const result = await resultRes.json();
+        if (!resultRes.ok) throw new Error(result.detail || "Could not load subtitles.");
+
+        setCues(result.cues || []);
+
+        setJobStatus(
+          result.translation_status === "completed"
+            ? language === "my"
+              ? "စာတန်းများ ရရှိပြီး ဘာသာပြန်ပြီးပါပြီ။"
+              : "Subtitles extracted and translated."
+            : result.translation_note ||
+              (language === "my"
+                ? "စာတန်းများ ရရှိပါပြီ။ ဘာသာပြန် Model မတပ်ဆင်ရသေးပါ။"
+                : "Subtitles extracted. Translation model is not installed.")
+        );
+
+        return;
+      }
+
+      setJobStatus(`${statusData.stage || statusData.status}...`);
+    }
+
+    throw new Error("Analysis is taking too long. Check the backend status and try again.");
+  } catch (e) {
+    setError(e instanceof Error ? e.message : "Unexpected processing error.");
+    setJobStatus("");
+  } finally {
+    setBusy(false);
+  }
+};
+
+  
+const resumeRecoveredJob = async (file?: File) => {
+  if (!file || !video || busy) return;
+
+  try {
+    setError("");
+
+    if (video.file.name.toLowerCase() !== "m6.mp4") {
+      throw new Error("Please select the original m6.mp4 video first.");
+    }
+
+    const data = JSON.parse(await file.text());
+
+    if (
+      data.job_id !== "026780250f304efdbbce28681a28cc45" ||
+      typeof data.job_token !== "string" ||
+      data.job_token.length < 20
+    ) {
+      throw new Error("Invalid recovery credentials file.");
+    }
+
+    const credentials: JobInfo = {
+      job_id: data.job_id,
+      job_token: data.job_token,
+      status: data.status || "queued",
+      stage: data.stage || "uploaded"
+    };
+
+    await startAnalysis(credentials);
+  } catch (e) {
+    setError(e instanceof Error ? e.message : "Could not recover the existing job.");
+  } finally {
+    if (recoveryInputRef.current) {
+      recoveryInputRef.current.value = "";
+    }
+  }
+};
+
+
+  const cancelJob = async () => {
+  if (!job) return;
+
+  try {
+    const response = await fetch(
+      `${API_BASE}/api/jobs/${job.job_id}`,
+      {
+        method: "DELETE",
+        headers: {
+          "X-Job-Token": job.job_token
+        }
+      }
+    );
+
+    const data = await response.json();
+
+    if (!response.ok) {
+      throw new Error(data.detail || "Could not cancel the job.");
+    }
+
+    setJob(null);
+    setBusy(false);
+    setCues([]);
+    setError("");
+    setJobStatus(
+      language === "my"
+        ? "လုပ်ဆောင်မှုကို ပယ်ဖျက်လိုက်ပါပြီ။"
+        : "Job cancelled successfully."
+    );
+
+  } catch (e) {
+    setError(
+      e instanceof Error ? e.message : "Could not cancel the job."
+    );
+  }
+}; 
 
   const startRender = async () => {
     if (!job || !cues.length || rendering) return;
     setRendering(true); setRendered(false); setRenderProgress(0); setError("");
     setRenderStage(language === "my" ? "MP4 ဖန်တီးရန် ပြင်ဆင်နေသည်..." : "Preparing MP4 export...");
     try {
+
+      console.log("RENDER STYLE SETTINGS:", {
+  fontFamily,
+  fontSize,
+  fontColor,
+  outlineColor,
+  backgroundOpacity,
+  position: subtitlePosition
+});
+
       const response = await fetch(`${API_BASE}/api/jobs/${job.job_id}/render`, {
         method: "POST",
         headers: { "Content-Type": "application/json", "X-Job-Token": job.job_token },
@@ -340,6 +547,13 @@ export default function App() {
 
           <div className="workspace-grid">
             <div className="upload-panel">
+            <input
+  ref={recoveryInputRef}
+  type="file"
+  accept=".json,application/json"
+  hidden
+  onChange={e => resumeRecoveredJob(e.target.files?.[0])}
+/>  
               {!video ? (
                 <div
                   className={`dropzone ${dragging ? "dragging" : ""}`}
@@ -352,13 +566,76 @@ export default function App() {
                   <h3>{language === "my" ? "ဗီဒီယိုဖိုင်ကို ဒီနေရာသို့ ဆွဲချပါ" : "Drop your video file here"}</h3>
                   <p>{language === "my" ? "သို့မဟုတ် အောက်ပါခလုတ်မှ ဖိုင်ရွေးချယ်ပါ" : "or select a file from your device"}</p>
                   <button className="primary-button" onClick={() => inputRef.current?.click()}><CloudUpload size={17}/>{t.browse}<ArrowRight size={16}/></button>
+                  
                   <div className="upload-meta"><span><FileVideo2 size={14}/>{t.formats}</span><span><Clock3 size={14}/>{t.limit}</span></div>
                 </div>
               ) : (
                 <div className="file-ready">
                   <div className="video-preview">
-                    <video src={video.url} controls onTimeUpdate={e => setPreviewTime(e.currentTarget.currentTime)} />
-                    {(() => { const active = cues.find(cue => previewTime >= cue.start && previewTime <= cue.end); const previewText = active ? (subtitleLanguage === "my" ? (active.translated_text || active.text) : active.text) : ""; return previewText ? <div style={{ position: "absolute", left: "5%", right: "5%", bottom: subtitlePosition === "bottom" ? 34 : subtitlePosition === "middle" ? "45%" : "auto", top: subtitlePosition === "top" ? 24 : "auto", transform: subtitlePosition === "middle" ? "translateY(50%)" : undefined, textAlign: "center", color: fontColor, fontFamily, fontSize: `clamp(12px, ${fontSize / 3}px, 28px)`, fontWeight: 700, lineHeight: 1.35, textShadow: `-2px -2px 0 ${outlineColor}, 2px -2px 0 ${outlineColor}, -2px 2px 0 ${outlineColor}, 2px 2px 0 ${outlineColor}`, background: `rgba(0,0,0,${backgroundOpacity / 100})`, borderRadius: 5, padding: "4px 8px", pointerEvents: "none", zIndex: 2 }}>{previewText}</div> : null; })()}
+                    <video ref={videoRef}src={video.url}controls onTimeUpdate={e => setPreviewTime(e.currentTarget.currentTime)}/>
+                    {(() => { const active = cues.find(cue => previewTime >= cue.start && previewTime <= cue.end)
+                      
+                    {(() => {
+  const active = cues.find(
+    cue => previewTime >= cue.start && previewTime <= cue.end
+  );
+
+  const previewText = active
+    ? (subtitleLanguage === "my"
+        ? (active.translated_text || active.text)
+        : active.text)
+    : "";
+
+  if (!previewText || !video || !videoFrame.height) return null;
+
+  const previewContainerHeight =
+  videoRef.current?.clientHeight ?? 220;
+
+  const frameBottom =
+  previewContainerHeight - videoFrame.top - videoFrame.height;
+
+  const verticalStyle =
+    subtitlePosition === "bottom"
+      ? {
+          bottom: frameBottom + videoFrame.height * 0.055
+        }
+      : subtitlePosition === "top"
+        ? {
+            top: videoFrame.top + videoFrame.height * 0.055
+          }
+        : {
+            top: videoFrame.top + videoFrame.height / 2,
+            transform: "translateY(-50%)"
+          };
+
+  return (
+    <div
+      style={{
+        position: "absolute",
+        left: videoFrame.left + videoFrame.width * 0.05,
+        width: videoFrame.width * 0.9,
+        ...verticalStyle,
+        textAlign: "center",
+        color: fontColor,
+        fontFamily,
+        fontSize: `clamp(12px, ${fontSize / 3}px, 28px)`,
+        whiteSpace: "nowrap",
+        fontWeight: 700,
+        lineHeight: 1.35,
+        textShadow: `-2px -2px 0 ${outlineColor}, 2px -2px 0 ${outlineColor}, -2px 2px 0 ${outlineColor}, 2px 2px 0 ${outlineColor}`,
+        background: `rgba(0,0,0,${backgroundOpacity / 100})`,
+        borderRadius: 5,
+        padding: "4px 8px",
+        pointerEvents: "none",
+        zIndex: 2
+      }}
+    >
+      {previewText}
+    </div>
+  );
+})()}
+                      
+                      ; const previewText = active ? (subtitleLanguage === "my" ? (active.translated_text || active.text) : active.text) : ""; return previewText ? <div style={{ position: "absolute", left: "5%", right: "5%", bottom: subtitlePosition === "bottom" ? 34 : subtitlePosition === "middle" ? "45%" : "auto", top: subtitlePosition === "top" ? 24 : "auto", transform: subtitlePosition === "middle" ? "translateY(50%)" : undefined, textAlign: "center", color: fontColor, fontFamily, fontSize: `clamp(12px, ${fontSize / 3}px, 28px)`, fontWeight: 700, lineHeight: 1.35, textShadow: `-2px -2px 0 ${outlineColor}, 2px -2px 0 ${outlineColor}, -2px 2px 0 ${outlineColor}, 2px 2px 0 ${outlineColor}`, background: `rgba(0,0,0,${backgroundOpacity / 100})`, borderRadius: 5, padding: "4px 8px", pointerEvents: "none", zIndex: 2 }}>{previewText}</div> : null; })()}
                     <span className="preview-label"><Check size={13}/> LOCAL PREVIEW</span>
                   </div>
                   <div className="file-details">
@@ -371,7 +648,33 @@ export default function App() {
                     <div><span>{t.resolution}</span><strong>{video.width} × {video.height}</strong></div>
                     <div><span>{t.size}</span><strong>{formatSize(video.file.size)}</strong></div>
                   </div>
-                  <button className="primary-button continue-button" onClick={startAnalysis} disabled={busy}>{busy ? <Activity size={17} className="spin"/> : <ArrowRight size={17}/>}{busy ? (language === "my" ? "လုပ်ဆောင်နေသည်..." : "Processing...") : (language === "my" ? "Upload & စာတန်းရှာရန်" : "Upload & Analyze")}</button>
+                  <button
+  type="button"
+  className="primary-button"
+  style={{ marginBottom: 10, background: "#263b58" }}
+  onClick={() => recoveryInputRef.current?.click()}
+  disabled={busy}
+>
+  <ArrowRight size={17} />
+  {language === "my" ? "ရှိပြီးသား Job ကို ပြန်စရန်" : "Resume Recovered Job"}
+</button>
+<button className="primary-button continue-button" onClick={() => startAnalysis()} disabled={busy}>{busy ? <Activity size={17} className="spin"/> : <ArrowRight size={17}/>}{busy ? (language === "my" ? "လုပ်ဆောင်နေသည်..." : "Processing...") : (language === "my" ? "Upload & စာတန်းရှာရန်" : "Upload & Analyze")}</button>
+
+                  {job && busy && (
+  <button
+    type="button"
+    onClick={cancelJob}
+    style={{
+      ...editorButton,
+      width: "100%",
+      marginTop: 10,
+      borderColor: "#a45b69",
+      color: "#ffb0bd"
+    }}
+  >
+    {language === "my" ? "လုပ်ဆောင်မှု ပယ်ဖျက်ရန်" : "Cancel Processing"}
+  </button>
+)}
                   {jobStatus && <div className="inline-notice"><Activity size={16}/>{jobStatus}</div>}
                   {cues.length > 0 && <div className="subtitle-results"><strong>{language === "my" ? `တွေ့ရှိသော စာတန်း ${cues.length} ကြောင်း` : `${cues.length} subtitle cues found`}</strong>{cues.slice(0, 12).map(cue => <div className="cue-row" key={cue.index}><small>{formatTime(cue.start)} – {formatTime(cue.end)}</small><p>{cue.text}</p>{cue.translated_text && <p className="cue-translation">{cue.translated_text}</p>}</div>)}{cues.length > 12 && <small>{language === "my" ? `နောက်ထပ် ${cues.length-12} ကြောင်းရှိသည်။` : `${cues.length-12} more cues are available through the API.`}</small>}</div>}
                   {cues.length > 0 && <section style={{ marginTop: 22, padding: 16, border: "1px solid rgba(130,160,200,.28)", borderRadius: 16, background: "rgba(10,20,38,.55)", color: "#e8eef8" }}>
@@ -380,7 +683,7 @@ export default function App() {
                       <select value={subtitleLanguage} onChange={e => setSubtitleLanguage(e.target.value as "my" | "en")} style={{ padding: "9px 12px", borderRadius: 9, background: "#17243a", color: "white", border: "1px solid #42536d" }}><option value="my">မြန်မာစာတန်း</option><option value="en">English subtitles</option></select>
                     </div>
                     <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(135px,1fr))", gap: 10, marginBottom: 16 }}>
-                      <label style={{ fontSize: 12, color: "#aebbd0" }}>Font family<select value={fontFamily} onChange={e=>setFontFamily(e.target.value)} style={editorInput}><option>Noto Sans Myanmar</option><option>Myanmar Text</option><option>Padauk</option><option>Arial</option></select></label>
+                      <label style={{ fontSize: 12, color: "#aebbd0" }}>Font family<select value={fontFamily} onChange={e=>setFontFamily(e.target.value)} style={editorInput}><option>Myanmar Text</option><option>Padauk</option><option>Arial</option></select></label>
                       <label style={{ fontSize: 12, color: "#aebbd0" }}>Font size<select value={fontSize} onChange={e=>setFontSize(Number(e.target.value))} style={editorInput}><option value={28}>28</option><option value={32}>32</option><option value={36}>36</option><option value={42}>42</option><option value={48}>48</option><option value={54}>54</option></select></label>
                       <label style={{ fontSize: 12, color: "#aebbd0" }}>Text color<input type="color" value={fontColor} onChange={e=>setFontColor(e.target.value)} style={{ ...editorInput, height: 38, padding: 3 }} /></label>
                       <label style={{ fontSize: 12, color: "#aebbd0" }}>Outline color<input type="color" value={outlineColor} onChange={e=>setOutlineColor(e.target.value)} style={{ ...editorInput, height: 38, padding: 3 }} /></label>

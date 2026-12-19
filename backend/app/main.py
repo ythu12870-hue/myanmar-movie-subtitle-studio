@@ -28,6 +28,7 @@ settings = get_settings()
 render_processes: dict[str, subprocess.Popen] = {}
 render_tasks: dict[str, asyncio.Task] = {}
 render_cancelled: set[str] = set()
+analysis_cancelled: set[str] = set()
 ALLOWED_EXTENSIONS = {".mp4", ".mkv", ".mov", ".avi", ".webm"}
 CHUNK_SIZE = 1024 * 1024
 upload_events = defaultdict(deque)
@@ -56,13 +57,9 @@ app.add_middleware(
 )
 
 def enforce_rate_limit(ip: str):
-    now = time.time()
-    events = upload_events[ip]
-    while events and events[0] < now - 3600:
-        events.popleft()
-    if len(events) >= settings.rate_limit_uploads_per_hour:
-        raise HTTPException(429, "Upload rate limit reached. Please try again later.")
-    events.append(now)
+    # LOCAL TESTING: Disable upload rate limit temporarily.
+    # Re-enable before public deployment.
+    return
 
 def get_authorized_job(job_id: str, token: str | None):
     if not token:
@@ -83,7 +80,7 @@ class RenderCue(BaseModel):
 class RenderRequest(BaseModel):
     cues: list[RenderCue] = Field(min_length=1, max_length=50000)
     subtitle_language: str = "my"
-    font_family: str = "Noto Sans Myanmar"
+    font_family: str = "Myanmar Text"
     font_size: int = 42
     font_color: str = "#FFFFFF"
     outline_color: str = "#000000"
@@ -109,6 +106,7 @@ def _ass_text(value: str) -> str:
     return value.replace("\r\n", "\n").replace("\r", "\n").replace("\n", r"\N")
 
 
+
 def _build_ass(payload: RenderRequest, duration: float, video_width: int, video_height: int) -> str:
     if payload.subtitle_language not in ("my", "en"):
         raise HTTPException(422, "subtitle_language must be 'my' or 'en'.")
@@ -123,37 +121,74 @@ def _build_ass(payload: RenderRequest, duration: float, video_width: int, video_
         raise HTTPException(422, "Subtitle position must be bottom, middle, or top.")
     if video_width < 1 or video_height < 1:
         raise HTTPException(422, "Could not determine the video dimensions for subtitle layout.")
+
     primary = _ass_color(payload.font_color)
     outline = _ass_color(payload.outline_color)
+
     back_alpha = round((100 - payload.background_opacity) * 2.55)
+    background = f"&H{back_alpha:02X}000000"
+
     alignment = {"bottom": 2, "middle": 5, "top": 8}[payload.position]
-    # Use the video's real dimensions as the ASS canvas. This prevents libass
-    # from using its tiny default canvas and placing subtitles outside the frame.
-    # Cap very large font selections on low-resolution videos for readability.
-    render_font_size = min(payload.font_size, max(18, round(video_height * 0.075)))
+
+    render_font_size = payload.font_size
     margin_lr = max(16, round(video_width * 0.055))
     margin_v = max(16, round(video_height * 0.055))
+
     lines = [
-        "[Script Info]", "ScriptType: v4.00+", f"PlayResX: {video_width}", f"PlayResY: {video_height}",
-        "WrapStyle: 0", "ScaledBorderAndShadow: yes", "",
+        "[Script Info]",
+        "ScriptType: v4.00+",
+        f"PlayResX: {video_width}",
+        f"PlayResY: {video_height}",
+        "WrapStyle: 2",
+        "ScaledBorderAndShadow: yes",
+        "",
         "[V4+ Styles]",
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
-        f"Style: Default,{payload.font_family},{render_font_size},{primary},{primary},{outline},&H{back_alpha:02X}000000,0,0,0,0,100,100,0,0,1,2,0,{alignment},{margin_lr},{margin_lr},{margin_v},1",
-        "", "[Events]", "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"
+
+        # Background style: transparent text with a semi-transparent black box.
+        f"Style: Background,{payload.font_family},{render_font_size},&HFF000000,&HFF000000,{background},&HFF000000,1,0,0,0,100,100,0,0,3,8,0,{alignment},{margin_lr},{margin_lr},{margin_v},1",
+
+        # Foreground style: visible text with a separate coloured outline.
+        f"Style: Default,{payload.font_family},{render_font_size},{primary},{primary},{outline},&HFF000000,1,0,0,0,100,100,0,0,1,2,0,{alignment},{margin_lr},{margin_lr},{margin_v},1",
+
+        "",
+        "[Events]",
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"
     ]
+
     rendered_cues = 0
+
     for cue in payload.cues:
         if cue.start < 0 or cue.end <= cue.start or cue.end > duration + 1:
             raise HTTPException(422, "Every subtitle cue must have valid timing within the video duration.")
+
         text = (cue.translated_text or cue.text) if payload.subtitle_language == "my" else cue.text
+
         if not text.strip():
             continue
+
         if len(text) > 10000:
             raise HTTPException(422, "A subtitle cue is too long.")
-        lines.append(f"Dialogue: 0,{_ass_time(cue.start)},{_ass_time(cue.end)},Default,,0,0,0,,{_ass_text(text)}")
+
+        start = _ass_time(cue.start)
+        end = _ass_time(cue.end)
+        ass_text = _ass_text(text)
+
+        # Layer 0: background rectangle.
+        lines.append(
+            f"Dialogue: 0,{start},{end},Background,,0,0,0,,{ass_text}"
+        )
+
+        # Layer 1: actual subtitle text and outline.
+        lines.append(
+            f"Dialogue: 1,{start},{end},Default,,0,0,0,,{ass_text}"
+        )
+
         rendered_cues += 1
+
     if rendered_cues == 0:
         raise HTTPException(422, "There are no non-empty subtitles to render.")
+
     return "\n".join(lines) + "\n"
 
 
@@ -385,37 +420,125 @@ def get_job(job_id: str, x_job_token: str | None = Header(default=None)):
         "processing_available": True
     }
 
+def analysis_is_cancelled(job_id: str) -> bool:
+    if job_id in analysis_cancelled:
+        return True
+
+    with connect() as db:
+        row = db.execute(
+            "SELECT status FROM jobs WHERE id=?",
+            (job_id,)
+        ).fetchone()
+
+    return row is None or row["status"] == "cancelled"
+
 
 async def run_analysis(job_id: str, source_mode: str, source_language: str | None):
+    if analysis_is_cancelled(job_id):
+        return
+
     with connect() as db:
-        row=db.execute("SELECT * FROM jobs WHERE id=?",(job_id,)).fetchone()
-        if not row or row["status"] == "cancelled": return
-        db.execute("UPDATE jobs SET status='processing', stage='detecting_subtitles', error=NULL, updated_at=? WHERE id=?",(time.time(),job_id))
-    video=Path(row["file_path"]); workdir=video.parent
+        row = db.execute(
+            "SELECT * FROM jobs WHERE id=?",
+            (job_id,)
+        ).fetchone()
+
+        if not row or row["status"] == "cancelled":
+            return
+
+        db.execute(
+            "UPDATE jobs SET status='processing', stage='detecting_subtitles', error=NULL, updated_at=? WHERE id=? AND status!='cancelled'",
+            (time.time(), job_id)
+        )
+
+    video = Path(row["file_path"])
+    workdir = video.parent
+
     try:
-        streams, extracted=await asyncio.to_thread(extract_embedded,video,workdir)
-        cues=[]; detected_language="unknown"; method="embedded_subtitles"
-        if source_mode in ("auto","embedded") and extracted:
-            # Use the first embedded subtitle stream by default; all detected tracks remain listed.
-            cues=extracted[0]["cues"]
-            detected_language=extracted[0]["stream"].get("language","unknown")
+        streams, extracted = await asyncio.to_thread(
+            extract_embedded, video, workdir
+        )
+
+        if analysis_is_cancelled(job_id):
+            return
+
+        cues = []
+        detected_language = "unknown"
+        method = "embedded_subtitles"
+
+        if source_mode in ("auto", "embedded") and extracted:
+            cues = extracted[0]["cues"]
+            detected_language = extracted[0]["stream"].get(
+                "language", "unknown"
+            )
         elif source_mode == "embedded":
-            raise ProcessingError("No extractable embedded subtitle track was found in this video.")
+            raise ProcessingError(
+                "No extractable embedded subtitle track was found in this video."
+            )
         else:
-            method="speech_recognition"
-            detected_language,cues=await asyncio.to_thread(transcribe,video,workdir,source_language)
+            method = "speech_recognition"
+            detected_language, cues = await asyncio.to_thread(
+                transcribe, video, workdir, source_language
+            )
+
+        if analysis_is_cancelled(job_id):
+            return
+
         if not cues:
-            raise ProcessingError("No subtitle cues or speech segments could be produced from this video.")
+            raise ProcessingError(
+                "No subtitle cues or speech segments could be produced from this video."
+            )
+
         with connect() as db:
-            db.execute("UPDATE jobs SET stage='translating', updated_at=? WHERE id=?",(time.time(),job_id))
-        cues,translation_status,translation_note=await asyncio.to_thread(translate_argos,cues,detected_language)
-        result={"method":method,"detected_language":detected_language,"subtitle_streams":streams,"tracks":extracted if method=="embedded_subtitles" else [],"cue_count":len(cues),"cues":cues,"translation_status":translation_status,"translation_note":translation_note}
-        (workdir/"analysis.json").write_text(json.dumps(result,ensure_ascii=False,indent=2),encoding="utf-8")
+            db.execute(
+                "UPDATE jobs SET stage='translating', updated_at=? WHERE id=? AND status='processing'",
+                (time.time(), job_id)
+            )
+
+        if analysis_is_cancelled(job_id):
+            return
+
+        cues, translation_status, translation_note = await asyncio.to_thread(
+            translate_argos, cues, detected_language
+        )
+
+        if analysis_is_cancelled(job_id):
+            return
+
+        result = {
+            "method": method,
+            "detected_language": detected_language,
+            "subtitle_streams": streams,
+            "tracks": extracted if method == "embedded_subtitles" else [],
+            "cue_count": len(cues),
+            "cues": cues,
+            "translation_status": translation_status,
+            "translation_note": translation_note
+        }
+
+        if analysis_is_cancelled(job_id):
+            return
+
+        (workdir / "analysis.json").write_text(
+            json.dumps(result, ensure_ascii=False, indent=2),
+            encoding="utf-8"
+        )
+
         with connect() as db:
-            db.execute("UPDATE jobs SET status='analyzed', stage='analysis_complete', updated_at=?, error=NULL WHERE id=?",(time.time(),job_id))
+            db.execute(
+                "UPDATE jobs SET status='analyzed', stage='analysis_complete', updated_at=?, error=NULL WHERE id=? AND status='processing'",
+                (time.time(), job_id)
+            )
+
     except Exception as exc:
+        if analysis_is_cancelled(job_id):
+            return
+
         with connect() as db:
-            db.execute("UPDATE jobs SET status='failed', stage='failed', error=?, updated_at=? WHERE id=?",(str(exc)[:1000],time.time(),job_id))
+            db.execute(
+                "UPDATE jobs SET status='failed', stage='failed', error=?, updated_at=? WHERE id=? AND status!='cancelled'",
+                (str(exc)[:1000], time.time(), job_id)
+            )
 
 @app.post("/api/jobs/{job_id}/analyze", status_code=202)
 def analyze_job(background_tasks: BackgroundTasks, job_id: str, request: Request, x_job_token: str | None = Header(default=None)):
@@ -512,6 +635,8 @@ async def cancel_job(job_id: str, x_job_token: str | None = Header(default=None)
     row = get_authorized_job(job_id, x_job_token)
     if row["status"] in ("completed", "cancelled", "expired"):
         raise HTTPException(409, f"Cannot cancel a job with status '{row['status']}'.")
+    if row["status"] == "processing":
+        analysis_cancelled.add(job_id)
     if row["status"] == "rendering":
         render_cancelled.add(job_id)
         process = render_processes.get(job_id)
