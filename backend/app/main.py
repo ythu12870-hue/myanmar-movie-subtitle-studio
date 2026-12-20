@@ -139,7 +139,7 @@ def _build_ass(payload: RenderRequest, duration: float, video_width: int, video_
         "ScriptType: v4.00+",
         f"PlayResX: {video_width}",
         f"PlayResY: {video_height}",
-        "WrapStyle: 2",
+        "WrapStyle: 0",
         "ScaledBorderAndShadow: yes",
         "",
         "[V4+ Styles]",
