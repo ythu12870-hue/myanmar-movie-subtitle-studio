@@ -13,6 +13,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 import re
+import unicodedata
 from fastapi import BackgroundTasks
 import json
 import traceback
@@ -100,12 +101,81 @@ def _ass_color(value: str) -> str:
     return f"&H00{blue}{green}{red}"
 
 
+def _burmese_clusters_for_display(text: str):
+    clusters = []
+    join_next = False
+    for char in text:
+        category = unicodedata.category(char)
+        if clusters and (category.startswith("M") or join_next or char == "\\u200d"):
+            clusters[-1] += char
+        else:
+            clusters.append(char)
+        join_next = char in {"\\u1039", "\\u200d"}
+    return clusters
+
+
+
+def _burmese_clusters_for_display(text: str):
+    """Keep Myanmar combining marks and stacked characters together."""
+    clusters = []
+    join_next = False
+
+    for char in text:
+        category = unicodedata.category(char)
+
+        if clusters and (
+            category.startswith("M")
+            or join_next
+            or char == "\u200d"
+        ):
+            clusters[-1] += char
+        else:
+            clusters.append(char)
+
+        join_next = char in {"\u1039", "\u200d"}
+
+    return clusters
+
+
+def _wrap_ass_text(value: str, max_chars: int = 26) -> str:
+    """Wrap Burmese subtitles without reducing their font size."""
+    value = (value or "").strip()
+
+    if not value:
+        return value
+
+    words = value.split()
+
+    if len(words) < 2:
+        return value
+
+    lines = []
+    current = ""
+
+    for word in words:
+        candidate = f"{current} {word}".strip() if current else word
+
+        count = sum(
+            1 for cluster in _burmese_clusters_for_display(candidate)
+            if not cluster.isspace()
+        )
+
+        if current and count > max_chars:
+            lines.append(current)
+            current = word
+        else:
+            current = candidate
+
+    if current:
+        lines.append(current)
+
+    return "\n".join(lines)
+
+
 def _ass_text(value: str) -> str:
     # Prevent user text from injecting ASS override tags while preserving line breaks.
     value = value.replace("\\", r"\\").replace("{", r"\{").replace("}", r"\}")
     return value.replace("\r\n", "\n").replace("\r", "\n").replace("\n", r"\N")
-
-
 
 def _build_ass(payload: RenderRequest, duration: float, video_width: int, video_height: int) -> str:
     if payload.subtitle_language not in ("my", "en"):
@@ -139,7 +209,7 @@ def _build_ass(payload: RenderRequest, duration: float, video_width: int, video_
         "ScriptType: v4.00+",
         f"PlayResX: {video_width}",
         f"PlayResY: {video_height}",
-        "WrapStyle: 0",
+        "WrapStyle: 2",
         "ScaledBorderAndShadow: yes",
         "",
         "[V4+ Styles]",
@@ -172,7 +242,12 @@ def _build_ass(payload: RenderRequest, duration: float, video_width: int, video_
 
         start = _ass_time(cue.start)
         end = _ass_time(cue.end)
-        ass_text = _ass_text(text)
+        display_text = (
+            _wrap_ass_text(text)
+            if payload.subtitle_language == "my"
+            else text
+        )
+        ass_text = _ass_text(display_text)
 
         # Layer 0: background rectangle.
         lines.append(

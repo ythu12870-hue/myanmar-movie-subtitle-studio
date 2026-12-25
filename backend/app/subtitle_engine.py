@@ -1,5 +1,6 @@
 import gc
 import json
+from difflib import SequenceMatcher
 import os
 import re
 import unicodedata
@@ -266,10 +267,11 @@ def _load_myanmar_translation_model():
 
 
 
+
 def _build_translation_groups(cues):
     """
-    Build meaningful English translation groups using Whisper timestamps.
-    Prefer sentence endings and natural pauses over fixed time limits.
+    Build subtitle groups from Whisper word timestamps.
+    Preserve complete sentences and avoid splitting incomplete phrases.
     """
 
     tokens = []
@@ -280,154 +282,245 @@ def _build_translation_groups(cues):
         if not cue_text:
             continue
 
-        cue_start = float(cue["start"])
-        cue_end = float(cue["end"])
         words = cue.get("words") or []
 
-        if words:
-            for word in words:
-                word_text = (word.get("word") or "").strip()
+        if not words:
+            # Fallback: distribute cue duration across text words.
+            # This keeps subtitles even when word timestamps are missing.
+            fallback_words = re.findall(r"\S+", cue_text)
+            if not fallback_words:
+                continue
 
-                if not word_text:
-                    continue
+            cue_start = float(cue["start"])
+            cue_end = float(cue["end"])
+            total_weight = sum(max(len(word), 1) for word in fallback_words)
+            current_time = cue_start
 
-                tokens.append({
-                    "text": word_text,
-                    "start": float(word["start"]),
-                    "end": float(word["end"]),
-                    "cue_index": cue_index,
-                })
-
-        else:
-            # Fallback for subtitles without word timestamps.
-            matches = list(re.finditer(r"\S+", cue_text))
-
-            total_chars = sum(len(m.group()) for m in matches)
-            elapsed_chars = 0
-            duration = max(0.0, cue_end - cue_start)
-
-            for match in matches:
-                word_text = match.group()
-                weight = len(word_text)
-
-                word_start = (
-                    cue_start
-                    + duration * elapsed_chars / max(1, total_chars)
-                )
-
-                elapsed_chars += weight
-
-                word_end = (
-                    cue_start
-                    + duration * elapsed_chars / max(1, total_chars)
-                )
+            for i, word_text in enumerate(fallback_words):
+                if i == len(fallback_words) - 1:
+                    word_end = cue_end
+                else:
+                    word_end = current_time + (
+                        (cue_end - cue_start)
+                        * max(len(word_text), 1) / total_weight
+                    )
 
                 tokens.append({
                     "text": word_text,
-                    "start": word_start,
+                    "start": current_time,
                     "end": word_end,
                     "cue_index": cue_index,
+                    "first_in_cue": i == 0,
                 })
+                current_time = word_end
+
+            continue
+
+        timed_words = [
+            word for word in words
+            if (word.get("word") or "").strip()
+        ]
+
+        cue_tokens = []
+
+        for i, word in enumerate(timed_words):
+            cue_tokens.append({
+                "text": (word.get("word") or "").strip(),
+                "start": float(word["start"]),
+                "end": float(word["end"]),
+                "cue_index": cue_index,
+                "first_in_cue": i == 0,
+            })
+
+        text_words = re.findall(r"\S+", cue_text)
+
+        normalize = lambda value: re.sub(
+            r"[^a-z0-9]", "", value.lower()
+        )
+
+        timed_ranges = []
+        timed_stream = ""
+
+        for word in timed_words:
+            value = normalize(word.get("word", ""))
+            timed_ranges.append((
+                len(timed_stream),
+                len(timed_stream) + len(value)
+            ))
+            timed_stream += value
+
+        text_normalized = [
+            normalize(word)
+            for word in text_words
+        ]
+
+        timed_normalized = [
+            normalize(word.get("word", ""))
+            for word in timed_words
+        ]
+
+        matcher = SequenceMatcher(
+            None,
+            timed_normalized,
+            text_normalized,
+            autojunk=False
+        )
+
+        text_to_timed = {}
+
+        for timed_start, text_start, match_size in matcher.get_matching_blocks():
+            for offset in range(match_size):
+                text_to_timed[text_start + offset] = (
+                    timed_start + offset
+                )
+
+        for text_index, text_word in enumerate(text_words):
+            timed_index = text_to_timed.get(text_index)
+
+            if timed_index is None:
+                continue
+
+            first_letter = re.search(r"[A-Za-z]", text_word)
+
+            if first_letter and text_word[
+                first_letter.start()
+            ].isupper():
+                original = cue_tokens[timed_index]["text"]
+                cue_tokens[timed_index]["text"] = (
+                    original[:1].upper() + original[1:]
+                )
+
+            suffix = re.search(
+                r'([,;:.!?]+["\')\]]*)$',
+                text_word
+            )
+
+            if suffix:
+                punctuation = suffix.group(1)
+                original = cue_tokens[timed_index]["text"]
+
+                if not original.endswith(punctuation):
+                    cue_tokens[timed_index]["text"] = (
+                        original + punctuation
+                    )
+
+        tokens.extend(cue_tokens)
 
     if not tokens:
         return []
 
-    # Group by complete sentences and natural speaking pauses.
-    natural_groups = []
+    sentence_groups = []
     current_group = []
 
+    # Words that normally indicate an unfinished phrase.
+    incomplete_endings = {
+        "a", "an", "the", "to", "of", "for", "from", "with",
+        "in", "on", "at", "by", "as", "than",
+        "which", "who", "whose", "because", "although",
+        "though", "while", "when", "if",
+        "and", "or", "but", "so", "yet",
+        "not"
+    }
+
+    def clean_word(token):
+        return re.sub(
+            r"^[^a-z0-9']+|[^a-z0-9']+$",
+            "",
+            token["text"].lower()
+        )
+
+
+
+    def finish_group():
+        nonlocal current_group
+
+        if not current_group:
+            return
+
+        sentence_groups.append({
+            "cue_indices": list(dict.fromkeys(
+                token["cue_index"] for token in current_group
+            )),
+            "start": current_group[0]["start"],
+            "end": current_group[-1]["end"],
+            "text": " ".join(
+                token["text"] for token in current_group
+            ).strip(),
+        })
+
+        current_group = []
+
     for token in tokens:
-        if current_group:
-            previous = current_group[-1]
-            pause = token["start"] - previous["end"]
+        if not current_group:
+            current_group.append(token)
+            continue
 
-            previous_ends_sentence = bool(
-                re.search(r'[.!?]["\')\]]*$', previous["text"])
+        previous = current_group[-1]
+        previous_text = previous["text"].rstrip()
+        previous_word = clean_word(previous)
+        current_word = clean_word(token)
+
+        pause = token["start"] - previous["end"]
+
+        strong_end = bool(
+            re.search(r'[.!?]["\')\]]*$', previous_text)
+        )
+
+        segment_changed = (
+            token["cue_index"] != previous["cue_index"]
+        )
+
+        previous_incomplete = (
+            previous_word in incomplete_endings
+        )
+
+        current_is_continuation = (
+            current_word in incomplete_endings
+        )
+
+        soft_joiners = {"and", "or", "but", "so", "yet"}
+
+        split = False
+
+        if strong_end:
+            split = True
+
+        # Split long groups at a word boundary, not after connectors.
+        elif (
+            len(current_group) >= 10
+            and not previous_incomplete
+            and not current_is_continuation
+        ):
+            split = True
+
+        elif (
+            pause >= 0.75
+            and not previous_incomplete
+            and len(current_group) >= 2
+            and (
+                not current_is_continuation
+                or current_word in soft_joiners
             )
+        ):
+            split = True
 
-            # A clear pause can indicate a natural phrase boundary.
-            if previous_ends_sentence or pause >= 0.70:
-                natural_groups.append(current_group)
-                current_group = []
+        elif (
+            segment_changed
+            and token.get("first_in_cue", False)
+            and token["text"][:1].isupper()
+            and not previous_incomplete
+            and len(current_group) >= 2
+        ):
+            split = True
+
+        if split:
+            finish_group()
 
         current_group.append(token)
 
-    if current_group:
-        natural_groups.append(current_group)
+    finish_group()
 
-    # Only split exceptionally long groups.
-    # Prefer a natural pause when a split is necessary.
-    max_chars = 150
-    max_duration = 9.0
-    final_groups = []
-
-    for group in natural_groups:
-        current = []
-
-        for token in group:
-            candidate = current + [token]
-
-            candidate_text = " ".join(
-                item["text"] for item in candidate
-            )
-
-            candidate_duration = (
-                candidate[-1]["end"] - candidate[0]["start"]
-            )
-
-            exceeds_limit = (
-                len(candidate_text) > max_chars
-                or candidate_duration > max_duration
-            )
-
-            if current and exceeds_limit:
-                # Find a natural pause near the end of the current phrase.
-                split_index = None
-
-                for i in range(len(current) - 1, 0, -1):
-                    gap = (
-                        current[i]["start"] - current[i - 1]["end"]
-                    )
-
-                    if gap >= 0.35:
-                        split_index = i
-                        break
-
-                if split_index is not None:
-                    final_groups.append(current[:split_index])
-                    current = current[split_index:]
-                else:
-                    final_groups.append(current)
-                    current = []
-
-            current.append(token)
-
-        if current:
-            final_groups.append(current)
-
-    # Build final translation groups.
-    result = []
-
-    for group in final_groups:
-        phrase = " ".join(
-            item["text"] for item in group
-        ).strip()
-
-        if not phrase:
-            continue
-
-        source_indices = sorted({
-            item["cue_index"] for item in group
-        })
-
-        result.append({
-            "cue_indices": source_indices,
-            "start": round(group[0]["start"], 3),
-            "end": round(group[-1]["end"], 3),
-            "text": phrase,
-        })
-
-    return result
+    return sentence_groups
 
 
 
